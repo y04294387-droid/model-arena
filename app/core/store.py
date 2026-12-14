@@ -1,9 +1,9 @@
 """本地持久化：SQLite + API Key 加密。
 
 设计要点：
-- 模型在 UI 中一律以匿名代号（A / B / C…）展示，真实 model_id 只在评分后揭晓
+- 模型在 UI 中直接显示真实名称（model_id），不匿名
 - API Key 优先用 Windows DPAPI 加密（与用户账户绑定），不可用时回退 Fernet
-- 评分支持多维度（dimensions JSON）+ 快捷标签（tags JSON）+ 加权总分
+- 自动分析结果存于 analyses 表（评委模型四维打分）
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 APP_DIR = Path(os.environ.get("MODEL_ARENA_HOME", Path.home() / ".model-arena"))
 DB_PATH = APP_DIR / "arena.db"
-_lock = threading.Lock()
+_lock = threading.RLock()  # 可重入锁，避免 get_battle_detail 等嵌套调用死锁
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS models (
@@ -49,10 +49,14 @@ CREATE TABLE IF NOT EXISTS responses (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
   battle_id         INTEGER NOT NULL REFERENCES battles(id),
   model_pk          INTEGER NOT NULL REFERENCES models(id),
-  slot              TEXT NOT NULL,    -- 本局中的匿名代号
-  position          INTEGER DEFAULT 0,-- 0=左 1=右，用于位置偏差分析
+  slot              TEXT NOT NULL,    -- 参战顺序代号（保留用于内部，不再对外显示匿名）
+  position          INTEGER DEFAULT 0,-- 0=左 1=右
   content           TEXT DEFAULT '',
+  reasoning_content TEXT DEFAULT '',  -- 思考内容（思考完成后可清空展示）
   latency_ms        INTEGER,
+  ttft_ms           INTEGER,          -- 首 token 延迟
+  tokens_per_sec    REAL DEFAULT 0,   -- 每秒 token 速率
+  reasoning_tokens_per_sec REAL DEFAULT 0,
   prompt_tokens     INTEGER,
   completion_tokens INTEGER,
   cost_yuan         REAL DEFAULT 0,
@@ -75,11 +79,22 @@ CREATE TABLE IF NOT EXISTS ratings (
   created_at   TEXT DEFAULT (datetime('now','localtime'))
 );
 
+CREATE TABLE IF NOT EXISTS analyses (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  battle_id    INTEGER NOT NULL REFERENCES battles(id),
+  judge_model  TEXT DEFAULT '',       -- 评委模型 ID（自动分析使用的模型）
+  winner_model TEXT DEFAULT '',       -- 判定获胜的模型 ID
+  summary      TEXT DEFAULT '',       -- 结论摘要
+  detail       TEXT DEFAULT '',       -- 各维度详细分析（JSON）
+  created_at   TEXT DEFAULT (datetime('now','localtime'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_resp_battle ON responses(battle_id);
 CREATE INDEX IF NOT EXISTS idx_rating_resp ON ratings(response_id);
+CREATE INDEX IF NOT EXISTS idx_analysis_battle ON analyses(battle_id);
 """
 
-DEFAULT_WEIGHTS = {"accuracy": 0.35, "relevance": 0.25, "fluency": 0.20, "safety": 0.20}
+DEFAULT_WEIGHTS = {"rigor": 0.35, "quality": 0.25, "relevance": 0.20, "authority": 0.20}
 
 
 # ---------------- 加密（DPAPI 优先，Fernet 兜底） ----------------
@@ -140,10 +155,25 @@ def decrypt_secret(token: str) -> str:
 
 # ---------------- 基础 DB ----------------
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """轻量列迁移：为老版本数据库补齐新增列（幂等）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(responses)").fetchall()}
+    additions = {
+        "reasoning_content": "TEXT DEFAULT ''",
+        "ttft_ms": "INTEGER",
+        "tokens_per_sec": "REAL DEFAULT 0",
+        "reasoning_tokens_per_sec": "REAL DEFAULT 0",
+    }
+    for name, decl in additions.items():
+        if name not in cols:
+            conn.execute(f"ALTER TABLE responses ADD COLUMN {name} {decl}")
+
+
 def init_db() -> None:
     APP_DIR.mkdir(parents=True, exist_ok=True)
     with _lock, _conn() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
 
 
 def _conn() -> sqlite3.Connection:
@@ -200,13 +230,17 @@ def create_battle(prompt: str, system_prompt: str, temperature: float,
 
 
 def save_response(battle_id: int, model_pk: int, slot: str, position: int, content: str,
-                  latency_ms: int | None, usage: dict, error: str | None, cost_yuan: float = 0.0) -> int:
+                  latency_ms: int | None, usage: dict, error: str | None, cost_yuan: float = 0.0,
+                  reasoning_content: str = "", ttft_ms: int | None = None,
+                  tokens_per_sec: float = 0.0, reasoning_tokens_per_sec: float = 0.0) -> int:
     with _lock, _conn() as conn:
         cur = conn.execute(
-            """INSERT INTO responses (battle_id, model_pk, slot, position, content, latency_ms,
+            """INSERT INTO responses (battle_id, model_pk, slot, position, content, reasoning_content,
+                                      latency_ms, ttft_ms, tokens_per_sec, reasoning_tokens_per_sec,
                                       prompt_tokens, completion_tokens, cost_yuan, error)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (battle_id, model_pk, slot, position, content, latency_ms,
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (battle_id, model_pk, slot, position, content, reasoning_content,
+             latency_ms, ttft_ms, tokens_per_sec, reasoning_tokens_per_sec,
              usage.get("prompt_tokens"), usage.get("completion_tokens"), cost_yuan, error),
         )
         return cur.lastrowid
@@ -235,6 +269,59 @@ def save_rating(response_id: int, dims: dict, is_winner: bool, tags: list[str],
              dims.get("fluency", 0), dims.get("safety", 0), weighted,
              int(is_winner), json.dumps(tags, ensure_ascii=False), note, confidence),
         )
+
+
+def save_analysis(battle_id: int, judge_model: str, winner_model: str,
+                  summary: str, detail: dict) -> int:
+    with _lock, _conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO analyses (battle_id, judge_model, winner_model, summary, detail)
+               VALUES (?,?,?,?,?)""",
+            (battle_id, judge_model, winner_model, summary, json.dumps(detail, ensure_ascii=False)),
+        )
+        return cur.lastrowid
+
+
+def get_analysis(battle_id: int) -> dict | None:
+    with _lock, _conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM analyses WHERE battle_id=? ORDER BY id DESC LIMIT 1", (battle_id,)
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["detail"] = json.loads(d["detail"]) if d["detail"] else {}
+        except Exception:
+            d["detail"] = {}
+        return d
+
+
+def list_analyses() -> list[dict]:
+    """返回所有自动分析结果，并附带每个 slot 对应的真实 model_id。"""
+    with _lock, _conn() as conn:
+        rows = conn.execute(
+            """SELECT a.battle_id, a.judge_model, a.winner_model, a.summary, a.detail
+               FROM analyses a ORDER BY a.id"""
+        ).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["detail"] = json.loads(d["detail"]) if d["detail"] else {}
+            except Exception:
+                d["detail"] = {}
+            # 把 slot 映射到真实 model_id
+            resp_rows = conn.execute(
+                """SELECT r.slot, m.model_id FROM responses r
+                   JOIN models m ON m.id=r.model_pk WHERE r.battle_id=?""", (d["battle_id"],)
+            ).fetchall()
+            slot_map = {x["slot"]: x["model_id"] for x in resp_rows}
+            for slot, m in d["detail"].items():
+                if isinstance(m, dict) and slot in slot_map:
+                    m["model_id"] = slot_map[slot]
+            result.append(d)
+        return result
 
 
 def list_battles(limit: int = 100, keyword: str = "") -> list[dict]:

@@ -3,7 +3,7 @@
 用法：
     python build_exe.py
 
-产物：dist/ModelArena.exe
+产物：dist/ModelArena.exe（含应用图标）
 """
 from __future__ import annotations
 
@@ -17,10 +17,12 @@ PyInstaller.__main__.run([
     "--noconfirm",
     "--clean",
     "--paths=.",
+    "--icon=app/icon.ico",
+    "--add-data=app/icon.ico;app",
     "--hidden-import=app.core.store",
     "--hidden-import=app.core.api",
     "--hidden-import=app.core.scoring",
-    "--hidden-import=app.core.prompts",
+    "--hidden-import=app.core.analyzer",
     "--hidden-import=app.ui.main_window",
     "--hidden-import=app.ui.add_model_dialog",
     "--hidden-import=app.ui.widgets",

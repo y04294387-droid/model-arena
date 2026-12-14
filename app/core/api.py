@@ -1,8 +1,17 @@
-"""OpenAI 兼容 API：连接测试、拉取模型列表、流式对话。"""
+"""OpenAI 兼容 API：连接测试、拉取模型列表、流式对话。
+
+流式事件协议（stream_chat 依次 yield）：
+    {"type": "reasoning", "text": str}    # 思考内容增量（DeepSeek-R1 / QwQ 等）
+    {"type": "delta", "text": str}        # 正文增量
+    {"type": "done", "latency_ms": int, "ttft_ms": int|None, "usage": {...},
+     "tokens_per_sec": float, "reasoning_tokens_per_sec": float}
+    {"type": "error", "error": str}
+"""
 from __future__ import annotations
 
 import json
-from typing import Callable, Iterator
+import time
+from typing import Iterator
 
 import httpx
 
@@ -26,15 +35,19 @@ def fetch_models(base_url: str, api_key: str, timeout: float = 20.0) -> list[str
 
 
 def stream_chat(base_url: str, api_key: str, model_id: str, messages: list[dict],
-                temperature: float = 0.7, timeout: float = 180.0) -> Iterator[dict]:
-    """流式调用，依次 yield：
-      {"type":"delta","text":...}
-      {"type":"done","latency_ms":int,"usage":{...}}
-      {"type":"error","error":str}
+                temperature: float = 0.7, timeout: float = 300.0) -> Iterator[dict]:
+    """流式调用，同时解析正文（content）与思考内容（reasoning_content）。
+
+    - 记录首 token 时间（TTFT）与总耗时
+    - 统计每秒 token 速率（tokens_per_sec）
+    - 思考内容与正文分开 yield，UI 据此「思考中 → 正文」切换显示
     """
-    import time
     started = time.perf_counter()
+    first_token_at: float | None = None
     usage: dict = {}
+    total_tokens = 0
+    total_reasoning_tokens = 0
+
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     payload = {
         "model": model_id, "messages": messages,
@@ -46,10 +59,13 @@ def stream_chat(base_url: str, api_key: str, model_id: str, messages: list[dict]
             with client.stream("POST", base_url.rstrip("/") + "/chat/completions",
                                json=payload, headers=headers) as resp:
                 if resp.status_code != 200:
-                    body = resp.read().decode("utf-8", "ignore")[:400]
+                    body = resp.read().decode("utf-8", "ignore")[:500]
                     yield {"type": "error", "error": f"HTTP {resp.status_code}: {body}"}
                     return
-                for line in resp.iter_lines():
+                for raw in resp.iter_lines():
+                    if not raw:
+                        continue
+                    line = raw.strip()
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -62,11 +78,34 @@ def stream_chat(base_url: str, api_key: str, model_id: str, messages: list[dict]
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                     choices = chunk.get("choices") or []
-                    if choices:
-                        delta = (choices[0].get("delta") or {}).get("content")
-                        if delta:
-                            yield {"type": "delta", "text": delta}
-        yield {"type": "done", "latency_ms": round((time.perf_counter() - started) * 1000), "usage": usage}
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    content = delta.get("content") or ""
+                    if reasoning:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                        total_reasoning_tokens += 1
+                        yield {"type": "reasoning", "text": reasoning}
+                    if content:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                        total_tokens += 1
+                        yield {"type": "delta", "text": content}
+
+        elapsed = time.perf_counter() - started
+        ttft_ms = round((first_token_at - started) * 1000) if first_token_at else None
+        tps = round(total_tokens / elapsed, 2) if elapsed > 0 else 0.0
+        rtps = round(total_reasoning_tokens / elapsed, 2) if elapsed > 0 else 0.0
+        yield {
+            "type": "done",
+            "latency_ms": round(elapsed * 1000),
+            "ttft_ms": ttft_ms,
+            "usage": usage,
+            "tokens_per_sec": tps,
+            "reasoning_tokens_per_sec": rtps,
+        }
     except Exception as e:  # noqa: BLE001
         yield {"type": "error", "error": f"{type(e).__name__}: {e}"}
 
